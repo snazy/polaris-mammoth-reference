@@ -17,6 +17,7 @@
 # under the License.
 #
 
+# Replay: scored campaign, second start (the first start's Mammoth 0.8.5 skipped worker uploads).
 name: CI
 
 on:
