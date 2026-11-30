@@ -1,0 +1,457 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      backend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.backend == 'true' || steps.filter.outputs.config_docs == 'true' }}
+      helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' || steps.filter.outputs.helm_docs == 'true' }}
+      regtests: ${{ github.event_name != 'pull_request' || steps.filter.outputs.regtests == 'true' }}
+      spark: ${{ github.event_name != 'pull_request' || steps.filter.outputs.spark == 'true' }}
+      python_client: ${{ github.event_name != 'pull_request' || steps.filter.outputs.python_client == 'true' }}
+      docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
+      guides: ${{ github.event_name != 'pull_request' || steps.filter.outputs.guides == 'true' }}
+      changelog: ${{ github.event_name != 'pull_request' || steps.filter.outputs.changelog == 'true' }}
+      build_logic: ${{ github.event_name != 'pull_request' || steps.filter.outputs.build_logic == 'true' }}
+    steps:
+      - name: Checkout
+        # Needed for git-based diffing below; the default GitHub-API-based mode of
+        # dorny/paths-filter computes changed files against the PR's merge-base, which
+        # misses changes already on the base branch that the PR's test merge commit
+        # actually incorporates.
+        #
+        # No 'ref:' override: the default checkout for a pull_request event checks out
+        # the same merge-commit ref every other job in this workflow builds and tests,
+        # so the file list below reflects the same tree those jobs actually run against.
+        # fetch-depth: 2 (not the default 1, and not 0/full-history) is just enough to
+        # also have that merge commit's first parent available locally (see below).
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Resolve base commit
+        # github.event.pull_request.base.sha is NOT reliably the base branch's current
+        # tip: it only updates on certain PR webhook events and can be far behind by the
+        # time this job actually runs (observed 87 commits stale on a real run), which
+        # made the filter below see every intervening, unrelated commit to main as
+        # "changed" by this PR. The merge commit's first parent is, by construction,
+        # exactly the base tip GitHub used to build it - always fresh, never stale.
+        id: base-commit
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # Empty token forces git-based diffing (see Checkout step above) instead of
+          # the GitHub-API-based mode, which is otherwise used unconditionally for
+          # pull_request-triggered workflows and ignores the 'base' input below.
+          token: ''
+          # A commit SHA (rather than a branch name) makes paths-filter diff directly
+          # against this commit instead of computing a merge-base with it.
+          base: ${{ steps.base-commit.outputs.sha }}
+          # 'some-with-excludes' makes the '!'-prefixed patterns below true exclusions.
+          # With the default 'some', a lone '**' already matches every file and the
+          # exclusions are evaluated as independent (and so mostly moot) match patterns,
+          # meaning every PR would select the backend suite regardless of what changed.
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            backend:
+              - '**'
+              - '!helm/**'
+              - '!regtests/**'
+              - '!plugins/*/regtests/**'
+              - '!client/python/**'
+              - '!site/**'
+              # The Spark plugin has its own filter below: nothing else depends on it, so a
+              # Spark-only change does not need the runtime-service, admin or image jobs.
+              - '!plugins/spark/**'
+              # Changelog fragments are validated by the quick-checks job
+              - '!changelog.d/**'
+              # Only root-level doc files (README.md, CONTRIBUTING.md, ...) are excluded
+              # here, not '**/*.md': a markdown file inside a module (e.g. a test
+              # resource/fixture consumed by an actual Java test) is still backend input.
+              - '!*.md'
+            helm:
+              - 'helm/**'
+            regtests:
+              - 'regtests/**'
+              - 'plugins/*/regtests/**'
+            spark:
+              - 'plugins/spark/**'
+            python_client:
+              - 'client/python/**'
+            docs:
+              - '**/*.md'
+              - 'site/**'
+            # The guide tests take ~15 minutes and only verify the guides themselves, so PRs run them
+            # only for changes to the guides or the guide test tooling. Pushes (main, release/*)
+            # always run them, which catches backend changes that break a guide.
+            guides:
+              - 'site/content/guides/**'
+              - 'site/it/**'
+              - '.github/workflows/ci.yml'
+            changelog:
+              - 'changelog.d/**'
+            build_logic:
+              - 'build-logic/**'
+              # build-logic imports this catalog, which has the dependencies of its tests
+              - 'gradle/baselibs.versions.toml'
+              - 'gradle/license-check-plugin/**'
+              # license-check-plugin imports this catalog; its tests also use the Quarkus version
+              - 'gradle/libs.versions.toml'
+              # license-check-plugin tests use the license policy as a test resource
+              - 'gradle/license-policy.json'
+            # 'some-with-excludes' makes exclusions final, so these generated-doc paths
+            # can't be re-included within the 'backend'/'helm' filters above; they're
+            # OR-ed into the job outputs instead (see `outputs:` above).
+            config_docs:
+              # Generated from code by `make config-doc-verify`; a hand-edit of this
+              # generated file (without the code change) should still fail build-checks
+              # instead of silently skipping it.
+              - 'site/content/in-dev/unreleased/configuration/config-sections/**'
+            helm_docs:
+              # Generated by `make helm-doc-verify`; same reasoning as config_docs above.
+              - 'site/content/in-dev/unreleased/helm-chart/reference.md'
+
+  # Cheap checks that do not justify a runner of their own: each job needs a runner from the pool
+  # shared by all ASF projects, and the job setup takes longer than these checks themselves.
+  quick-checks:
+    name: Quick Checks
+    needs: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: &setup-java-vars
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Setup test environment
+        uses: $/.github/actions/setup-test-env
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run RAT license check
+        env: &gradle_env_vars
+          GRADLE_TOS_ACCEPTED: ${{ vars.GRADLE_TOS_ACCEPTED }}
+          DEVELOCITY_SERVER: ${{ vars.DEVELOCITY_SERVER }}
+          DEVELOCITY_PROJECT_ID: ${{ vars.DEVELOCITY_PROJECT_ID }}
+          DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }} # zizmor: ignore[secrets-outside-env]
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # zizmor: ignore[secrets-outside-env]
+        run: ./gradlew rat
+      # The following steps also run when a previous check failed, so that all failures are reported.
+      - name: Check changelog fragments
+        if: ${{ !cancelled() && needs.changes.outputs.changelog == 'true' }}
+        env: *gradle_env_vars
+        run: ./gradlew checkChangelogFragments
+      - name: Run build logic tests
+        if: ${{ !cancelled() && needs.changes.outputs.build_logic == 'true' }}
+        env: *gradle_env_vars
+        run: ./gradlew :polaris-build-logic:check :polaris-build-logic:integrationTest :polaris-license-check-plugin:check --continue
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: quick-checks
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: &test-archive-path |
+            **/build/test-results/**
+            **/build/reports/tests/**
+
+  build-checks:
+    name: Gradle Build Checks
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.spark == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Setup test environment
+        uses: $/.github/actions/setup-test-env
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run Checks
+        env: *gradle_env_vars
+        run: |
+          ./gradlew check sourceTarball distTar distZip publishToMavenLocal \
+            stageSparkSboms \
+            -x :polaris-runtime-service:test \
+            -x :polaris-admin:test \
+            -x rat \
+            -PnoIntegrationTests \
+            --continue
+      - name: Verify configuration reference is up to date
+        run: make config-doc-verify
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: build-checks
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: *test-archive-path
+
+  runtime-service-tests:
+    name: Runtime Service Tests
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Setup test environment
+        uses: $/.github/actions/setup-test-env
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run Quarkus runtime tests
+        env: *gradle_env_vars
+        run: ./gradlew :polaris-runtime-service:test --continue
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: runtime-service-tests
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: *test-archive-path
+
+  runtime-service-int-tests:
+    name: Runtime Service Integration Tests
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run Quarkus runtime tests
+        env: *gradle_env_vars
+        run: ./gradlew :polaris-runtime-service:intTest --continue
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: runtime-service-int-tests
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: *test-archive-path
+
+  admin-tool-tests:
+    name: Admin Tool Tests
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run Quarkus admin tests
+        env: *gradle_env_vars
+        run: ./gradlew :polaris-admin:test --continue
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: admin-tool-tests
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: *test-archive-path
+
+  integration-tests:
+    name: Other Integration Tests
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.spark == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Setup test environment
+        uses: $/.github/actions/setup-test-env
+      - name: Prepare Gradle build cache
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Run integration tests
+        env: *gradle_env_vars
+        run: |
+          ./gradlew \
+            intTest \
+            -x :polaris-runtime-service:intTest \
+            --continue
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: integration-tests
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
+      - name: Save partial Gradle build cache
+        uses: $/.github/actions/ci-incr-build-cache-save
+      - name: Archive test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: upload-${{ github.job }}-artifacts
+          path: *test-archive-path
+
+  store-gradle-cache:
+    name: Store Gradle Cache
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - quick-checks
+      - build-checks
+      - runtime-service-tests
+      - runtime-service-int-tests
+      - admin-tool-tests
+      - integration-tests
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: *setup-java-vars
+      - name: Collect partial Gradle build caches
+        id: gradle-cache
+        uses: $/.github/actions/ci-incr-build-cache-prepare
+        with:
+          cache-read-only: false
+      - name: Replay telemetry / begin
+        uses: ./.github/actions/replay-telemetry-begin
+      - name: Replay telemetry / end
+        if: always()
+        uses: ./.github/actions/replay-telemetry-end
+        with:
+          job: store-gradle-cache
+          cache-outputs: ${{ toJSON(steps.gradle-cache.outputs) }}
